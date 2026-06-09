@@ -48,6 +48,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/main.c
     Core/Src/LCD1602.c
     Core/Src/ILI9341.c
+    Core/Src/WS2812.c
 
 )
 

@@ -23,6 +23,8 @@
 /* USER CODE BEGIN Includes */
 #include "ILI9341.h"
 #include "image_rgb565.h"
+#include "LCD1602.h"
+#include "ws2812.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -45,6 +47,9 @@ I2C_HandleTypeDef hi2c1;
 
 SPI_HandleTypeDef hspi1;
 
+TIM_HandleTypeDef htim2;
+DMA_HandleTypeDef hdma_tim2_ch1;
+
 /* USER CODE BEGIN PV */
 
 /* USER CODE END PV */
@@ -52,10 +57,30 @@ SPI_HandleTypeDef hspi1;
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_SPI1_Init(void);
+static void MX_TIM2_Init(void);
 /* USER CODE BEGIN PFP */
+void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim)
+{
+    WS2812_OnDmaFinished(htim);
+}
+static void WS2812_ShowBlocking(WS2812_HandleTypeDef *ring)
+{
+    while (ring->busy) {
+        // wait
+    }
 
+    HAL_StatusTypeDef status = WS2812_Show(ring);
+    if (status != HAL_OK) {
+        Error_Handler();
+    }
+
+    while (ring->busy) {
+        // wait until DMA finished
+    }
+}
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -92,8 +117,10 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_I2C1_Init();
   MX_SPI1_Init();
+  MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
      ILI9341_HandleTypeDef tft = {
         .hspi = &hspi1,
@@ -119,28 +146,28 @@ int main(void)
         Error_Handler();
     }
 
-    status = ILI9341_FillScreen(&tft, ILI9341_RED);
-    if (status != HAL_OK) {
-        Error_Handler();
-    }
-    HAL_Delay(500);
+    // status = ILI9341_FillScreen(&tft, ILI9341_RED);
+    // if (status != HAL_OK) {
+    //     Error_Handler();
+    // }
+    // HAL_Delay(500);
 
-    status = ILI9341_FillScreen(&tft, ILI9341_GREEN);
-    if (status != HAL_OK) {
-        Error_Handler();
-    }
-    HAL_Delay(500);
+    // status = ILI9341_FillScreen(&tft, ILI9341_GREEN);
+    // if (status != HAL_OK) {
+    //     Error_Handler();
+    // }
+    // HAL_Delay(500);
 
-    status = ILI9341_FillScreen(&tft, ILI9341_BLUE);
-    if (status != HAL_OK) {
-        Error_Handler();
-    }
-    HAL_Delay(500);
+    // status = ILI9341_FillScreen(&tft, ILI9341_BLUE);
+    // if (status != HAL_OK) {
+    //     Error_Handler();
+    // }
+    // HAL_Delay(500);
 
-    status = ILI9341_FillScreen(&tft, ILI9341_BLACK);
-    if (status != HAL_OK) {
-        Error_Handler();
-    }
+    // status = ILI9341_FillScreen(&tft, ILI9341_BLACK);
+    // if (status != HAL_OK) {
+    //     Error_Handler();
+    // }
 
     // 如果已經有 image_rgb565.h，打開這段
     
@@ -156,6 +183,11 @@ int main(void)
         Error_Handler();
     }
     
+WS2812_HandleTypeDef ring;
+
+WS2812_Init(&ring, &htim2, TIM_CHANNEL_1);
+WS2812_SetBrightness(&ring, 32);
+uint8_t pos = 0;
 
   /* USER CODE END 2 */
 
@@ -164,12 +196,17 @@ int main(void)
   while (1)
   {    
     
-    // HAL_GPIO_WritePin(LCD_RST_GPIO_Port, LCD_RST_Pin, GPIO_PIN_RESET);
-    // HAL_Delay(1000);
+    // background: blue
+    WS2812_SetAll(&ring, 0, 0, 255);
 
-    // HAL_GPIO_WritePin(LCD_RST_GPIO_Port, LCD_RST_Pin, GPIO_PIN_SET);
-    // HAL_Delay(1000);
+    // foreground: black moving dot
+    WS2812_SetPixel(&ring, pos, 0, 0, 0);
 
+    WS2812_Show(&ring);
+
+    pos = (pos + 1) % WS2812_LED_COUNT;
+
+    HAL_Delay(120);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -284,6 +321,81 @@ static void MX_SPI1_Init(void)
   /* USER CODE BEGIN SPI1_Init 2 */
 
   /* USER CODE END SPI1_Init 2 */
+
+}
+
+/**
+  * @brief TIM2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM2_Init(void)
+{
+
+  /* USER CODE BEGIN TIM2_Init 0 */
+
+  /* USER CODE END TIM2_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
+
+  /* USER CODE BEGIN TIM2_Init 1 */
+
+  /* USER CODE END TIM2_Init 1 */
+  htim2.Instance = TIM2;
+  htim2.Init.Prescaler = 0;
+  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim2.Init.Period = 40-1;
+  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_PWM_Init(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 0;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM2_Init 2 */
+
+  /* USER CODE END TIM2_Init 2 */
+  HAL_TIM_MspPostInit(&htim2);
+
+}
+
+/**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA1_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA1_Channel5_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Channel5_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Channel5_IRQn);
 
 }
 
