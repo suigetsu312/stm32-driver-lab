@@ -1,0 +1,8 @@
+build
+mx.scratch
+!.settings
+cmake
+.settings
+.venv
+*.jpg 
+Drivers
