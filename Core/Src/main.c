@@ -22,9 +22,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "ILI9341.h"
-#include "image_rgb565.h"
-#include "LCD1602.h"
-#include "ws2812.h"
+#include "audio_adc_dma.h"
+#include "waveform_view.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -43,15 +42,104 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+ADC_HandleTypeDef hadc1;
+DMA_HandleTypeDef hdma_adc1;
+
 I2C_HandleTypeDef hi2c1;
 
 SPI_HandleTypeDef hspi1;
 
-TIM_HandleTypeDef htim2;
-DMA_HandleTypeDef hdma_tim2_ch1;
+TIM_HandleTypeDef htim3;
+
+UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
+static uint16_t s_audio_snapshot[AUDIO_SNAPSHOT_SIZE];
+static void CopyAudioSnapshot(void)
+{
+    /*
+     * 第一版粗暴關中斷複製。
+     * 512 samples = 1024 bytes，不算太大。
+     *
+     * 如果之後覺得關太久，可以改成根據 half/full buffer 複製。
+     */
+    __disable_irq();
 
+    for (uint16_t i = 0; i < AUDIO_SNAPSHOT_SIZE; i++) {
+        s_audio_snapshot[i] = g_audio_dma_buf[i];
+    }
+
+    __enable_irq();
+}
+static uint16_t AudioADC_GetWriteIndex(ADC_HandleTypeDef *hadc)
+{
+    uint16_t remaining = __HAL_DMA_GET_COUNTER(hadc->DMA_Handle);
+    return AUDIO_DMA_BUF_SIZE - remaining;
+}
+static void CopyAudioSnapshotOrdered(ADC_HandleTypeDef *hadc)
+{
+    uint16_t write_idx = AudioADC_GetWriteIndex(hadc);
+
+    /*
+     * write_idx 是 DMA 下一個準備寫的位置。
+     * 最舊資料就是 write_idx。
+     * 最新資料在 write_idx - 1。
+     *
+     * 所以 snapshot[0] 從 write_idx 開始複製，
+     * 形成時間順序：
+     *
+     * old -> new
+     */
+
+    __disable_irq();
+
+    for (uint16_t i = 0; i < AUDIO_SNAPSHOT_SIZE; i++) {
+        uint16_t src = write_idx + i;
+
+        if (src >= AUDIO_DMA_BUF_SIZE) {
+            src -= AUDIO_DMA_BUF_SIZE;
+        }
+
+        s_audio_snapshot[i] = g_audio_dma_buf[src];
+    }
+
+    __enable_irq();
+}void DrawAmplitudeBar(
+    ILI9341_HandleTypeDef *lcd,
+    const uint16_t *buf,
+    uint16_t len
+)
+{
+    if (lcd == NULL || buf == NULL || len == 0) {
+        return;
+    }
+
+    uint16_t min_v = 4095;
+    uint16_t max_v = 0;
+
+    for (uint16_t i = 0; i < len; i++) {
+        uint16_t v = buf[i];
+
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+    }
+
+    uint16_t amp = max_v - min_v;
+
+    /*
+     * 這個值要依你的麥克風調。
+     * 如果永遠滿格，調大，例如 1200、2000。
+     * 如果幾乎沒反應，調小，例如 200、400。
+     */
+    uint16_t bar_w = (uint32_t)amp * 320 / AMP_DISPLAY_MAX;
+
+    if (bar_w > 320) {
+        bar_w = 320;
+    }
+
+    ILI9341_FillRect(lcd, 0, 205, 320, 20, ILI9341_BLACK);
+    ILI9341_FillRect(lcd, 0, 205, bar_w, 20, ILI9341_YELLOW);
+}
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -60,32 +148,14 @@ static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_SPI1_Init(void);
-static void MX_TIM2_Init(void);
+static void MX_ADC1_Init(void);
+static void MX_USART1_UART_Init(void);
+static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
-void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim)
-{
-    WS2812_OnDmaFinished(htim);
-}
-static void WS2812_ShowBlocking(WS2812_HandleTypeDef *ring)
-{
-    while (ring->busy) {
-        // wait
-    }
-
-    HAL_StatusTypeDef status = WS2812_Show(ring);
-    if (status != HAL_OK) {
-        Error_Handler();
-    }
-
-    while (ring->busy) {
-        // wait until DMA finished
-    }
-}
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
 /* USER CODE END 0 */
 
 /**
@@ -120,74 +190,41 @@ int main(void)
   MX_DMA_Init();
   MX_I2C1_Init();
   MX_SPI1_Init();
-  MX_TIM2_Init();
+  MX_ADC1_Init();
+  MX_USART1_UART_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
-     ILI9341_HandleTypeDef tft = {
-        .hspi = &hspi1,
+  ILI9341_HandleTypeDef lcd = {
+      .hspi = &hspi1,
 
-        .cs_port = LCD_CS_GPIO_Port,
-        .cs_pin  = LCD_CS_Pin,
+      .cs_port = GPIOA,
+      .cs_pin  = GPIO_PIN_4,
 
-        .dc_port = LCD_DC_GPIO_Port,
-        .dc_pin  = LCD_DC_Pin,
+      .dc_port = GPIOB,
+      .dc_pin  = GPIO_PIN_0,
 
-        .rst_port = LCD_RST_GPIO_Port,
-        .rst_pin  = LCD_RST_Pin,
+      .rst_port = GPIOB,
+      .rst_pin  = GPIO_PIN_1,
 
-        // 如果 LED / BL 直接接 3.3V，就用 NULL
-        .bl_port = NULL,
-        .bl_pin  = 0,
-    };
+      .bl_port = NULL,
+      .bl_pin  = 0,
+  };
 
-    HAL_StatusTypeDef status;
-
-    status = ILI9341_Init(&tft);
-    if (status != HAL_OK) {
-        Error_Handler();
-    }
-
-    // status = ILI9341_FillScreen(&tft, ILI9341_RED);
-    // if (status != HAL_OK) {
-    //     Error_Handler();
-    // }
-    // HAL_Delay(500);
-
-    // status = ILI9341_FillScreen(&tft, ILI9341_GREEN);
-    // if (status != HAL_OK) {
-    //     Error_Handler();
-    // }
-    // HAL_Delay(500);
-
-    // status = ILI9341_FillScreen(&tft, ILI9341_BLUE);
-    // if (status != HAL_OK) {
-    //     Error_Handler();
-    // }
-    // HAL_Delay(500);
-
-    // status = ILI9341_FillScreen(&tft, ILI9341_BLACK);
-    // if (status != HAL_OK) {
-    //     Error_Handler();
-    // }
-
-    // 如果已經有 image_rgb565.h，打開這段
+  ILI9341_Init(&lcd);
     
-    status = ILI9341_DrawRGB565Image(
-        &tft,
-        0,
-        0,
-        IMAGE_WIDTH,
-        IMAGE_HEIGHT,
-        image_rgb565
-    );
-    if (status != HAL_OK) {
-        Error_Handler();
-    }
-    
-WS2812_HandleTypeDef ring;
+  ILI9341_FillScreen(&lcd, ILI9341_BLACK);
 
-WS2812_Init(&ring, &htim2, TIM_CHANNEL_1);
-WS2812_SetBrightness(&ring, 32);
-uint8_t pos = 0;
+  /*
+    * 確認 LCD 座標。
+    */
+  ILI9341_DrawFastHLine(&lcd, 0, 120, 320, ILI9341_DARKGREY);
+
+  if (AudioADC_Start(&hadc1, &htim3) != HAL_OK) {
+      ILI9341_FillScreen(&lcd, ILI9341_RED);
+      while (1) {}
+  }
+
+  uint32_t last_draw = 0;
 
   /* USER CODE END 2 */
 
@@ -195,18 +232,15 @@ uint8_t pos = 0;
   /* USER CODE BEGIN WHILE */
   while (1)
   {    
-    
-    // background: blue
-    WS2812_SetAll(&ring, 0, 0, 255);
+    uint32_t now = HAL_GetTick();
 
-    // foreground: black moving dot
-    WS2812_SetPixel(&ring, pos, 0, 0, 0);
+    if ((now - last_draw) >= DISPLAY_INTERVAL_MS) {
+        last_draw = now;
 
-    WS2812_Show(&ring);
-
-    pos = (pos + 1) % WS2812_LED_COUNT;
-
-    HAL_Delay(120);
+        CopyAudioSnapshotOrdered(&hadc1);
+        Waveform_DrawLineCentered(&lcd, s_audio_snapshot, AUDIO_SNAPSHOT_SIZE);
+        DrawAmplitudeBar(&lcd, s_audio_snapshot, AUDIO_SNAPSHOT_SIZE);
+    }
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -222,6 +256,7 @@ void SystemClock_Config(void)
 {
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+  RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
 
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
@@ -250,6 +285,59 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_ADC;
+  PeriphClkInit.AdcClockSelection = RCC_ADCPCLK2_DIV4;
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/**
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC1_Init(void)
+{
+
+  /* USER CODE BEGIN ADC1_Init 0 */
+
+  /* USER CODE END ADC1_Init 0 */
+
+  ADC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN ADC1_Init 1 */
+
+  /* USER CODE END ADC1_Init 1 */
+
+  /** Common config
+  */
+  hadc1.Instance = ADC1;
+  hadc1.Init.ScanConvMode = ADC_SCAN_DISABLE;
+  hadc1.Init.ContinuousConvMode = DISABLE;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConv = ADC_EXTERNALTRIGCONV_T3_TRGO;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.NbrOfConversion = 1;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Regular Channel
+  */
+  sConfig.Channel = ADC_CHANNEL_3;
+  sConfig.Rank = ADC_REGULAR_RANK_1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_1CYCLE_5;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC1_Init 2 */
+
+  /* USER CODE END ADC1_Init 2 */
+
 }
 
 /**
@@ -325,61 +413,80 @@ static void MX_SPI1_Init(void)
 }
 
 /**
-  * @brief TIM2 Initialization Function
+  * @brief TIM3 Initialization Function
   * @param None
   * @retval None
   */
-static void MX_TIM2_Init(void)
+static void MX_TIM3_Init(void)
 {
 
-  /* USER CODE BEGIN TIM2_Init 0 */
+  /* USER CODE BEGIN TIM3_Init 0 */
 
-  /* USER CODE END TIM2_Init 0 */
+  /* USER CODE END TIM3_Init 0 */
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
-  TIM_OC_InitTypeDef sConfigOC = {0};
 
-  /* USER CODE BEGIN TIM2_Init 1 */
+  /* USER CODE BEGIN TIM3_Init 1 */
 
-  /* USER CODE END TIM2_Init 1 */
-  htim2.Instance = TIM2;
-  htim2.Init.Prescaler = 0;
-  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 40-1;
-  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
+  /* USER CODE END TIM3_Init 1 */
+  htim3.Instance = TIM3;
+  htim3.Init.Prescaler = 32-1;
+  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim3.Init.Period = 125-1;
+  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
   {
     Error_Handler();
   }
   sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+  if (HAL_TIM_ConfigClockSource(&htim3, &sClockSourceConfig) != HAL_OK)
   {
     Error_Handler();
   }
-  if (HAL_TIM_PWM_Init(&htim2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_UPDATE;
   sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
   {
     Error_Handler();
   }
-  sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 0;
-  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
-  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-  if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN TIM2_Init 2 */
+  /* USER CODE BEGIN TIM3_Init 2 */
 
-  /* USER CODE END TIM2_Init 2 */
-  HAL_TIM_MspPostInit(&htim2);
+  /* USER CODE END TIM3_Init 2 */
+
+}
+
+/**
+  * @brief USART1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART1_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART1_Init 0 */
+
+  /* USER CODE END USART1_Init 0 */
+
+  /* USER CODE BEGIN USART1_Init 1 */
+
+  /* USER CODE END USART1_Init 1 */
+  huart1.Instance = USART1;
+  huart1.Init.BaudRate = 115200;
+  huart1.Init.WordLength = UART_WORDLENGTH_8B;
+  huart1.Init.StopBits = UART_STOPBITS_1;
+  huart1.Init.Parity = UART_PARITY_NONE;
+  huart1.Init.Mode = UART_MODE_TX_RX;
+  huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART1_Init 2 */
+
+  /* USER CODE END USART1_Init 2 */
 
 }
 
@@ -393,9 +500,9 @@ static void MX_DMA_Init(void)
   __HAL_RCC_DMA1_CLK_ENABLE();
 
   /* DMA interrupt init */
-  /* DMA1_Channel5_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel5_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Channel5_IRQn);
+  /* DMA1_Channel1_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Channel1_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Channel1_IRQn);
 
 }
 
@@ -416,20 +523,20 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(CS_MONITOR_GPIO_Port, CS_MONITOR_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0|GPIO_PIN_1, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, DC_MONITOR_Pin|RST_MONITOR_Pin, GPIO_PIN_RESET);
 
-  /*Configure GPIO pin : PA4 */
-  GPIO_InitStruct.Pin = GPIO_PIN_4;
+  /*Configure GPIO pin : CS_MONITOR_Pin */
+  GPIO_InitStruct.Pin = CS_MONITOR_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+  HAL_GPIO_Init(CS_MONITOR_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PB0 PB1 */
-  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1;
+  /*Configure GPIO pins : DC_MONITOR_Pin RST_MONITOR_Pin */
+  GPIO_InitStruct.Pin = DC_MONITOR_Pin|RST_MONITOR_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;

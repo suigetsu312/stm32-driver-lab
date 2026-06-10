@@ -49,8 +49,6 @@ extern "C" {
 
 /* USER CODE END EM */
 
-void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim);
-
 /* Exported functions prototypes ---------------------------------------------*/
 void Error_Handler(void);
 
@@ -59,6 +57,14 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define MIC_ADC_Pin GPIO_PIN_3
+#define MIC_ADC_GPIO_Port GPIOA
+#define CS_MONITOR_Pin GPIO_PIN_4
+#define CS_MONITOR_GPIO_Port GPIOA
+#define DC_MONITOR_Pin GPIO_PIN_0
+#define DC_MONITOR_GPIO_Port GPIOB
+#define RST_MONITOR_Pin GPIO_PIN_1
+#define RST_MONITOR_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
 

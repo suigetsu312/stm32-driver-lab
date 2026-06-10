@@ -38,9 +38,6 @@ typedef struct {
     uint8_t backlight;    // LCD_BL or 0x00
 } LCD1602_HandleTypeDef;
 
-
-
-
 static HAL_StatusTypeDef LCD1602_WriteExpander(
     LCD1602_HandleTypeDef *lcd,
     uint8_t value
